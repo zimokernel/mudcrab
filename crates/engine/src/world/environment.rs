@@ -188,6 +188,7 @@ pub struct ImageSpace {
     pub contrast: Option<f32>,
     pub tint_amount: Option<f32>,
     pub tint: Option<[f32; 3]>,
+    pub depth_of_field: [Option<f32>; 4],
 }
 
 /// One entry of a climate's weather list (`WLST`).
@@ -198,7 +199,7 @@ pub struct ClimateWeather {
     pub chance_global: Option<u32>,
 }
 
-#[derive(Resource, Debug, Default)]
+#[derive(Resource, Debug, Default, PartialEq)]
 pub struct EnvironmentCatalog {
     /// Whether the `cell_lighting` table could be read. When it could not, the catalog knows
     /// nothing about any cell, which is not the same as an authored cell without XCLL.
@@ -220,7 +221,7 @@ pub struct EnvironmentCatalog {
     parent_worlds: HashMap<u32, u32>,
     /// The pack's winning sun GMSTs in `sun::SUN_KEYS` order; `None` where the pack has none.
     sun_settings: [Option<f32>; 5],
-    /// `room_bounds` rows with a lighting template, by cell, in `ref_id` order.
+    /// Room marker data by cell, in reference ID order.
     room_bounds: HashMap<u32, Vec<RoomBound>>,
 }
 
@@ -233,7 +234,19 @@ pub struct RoomBound {
     pub position: [f32; 3],
     pub rotation: [f32; 3],
     pub half: [f32; 3],
-    pub lighting_template: u32,
+    pub lighting_template: Option<u32>,
+    pub image_space: Option<u32>,
+}
+
+impl RoomBound {
+    pub(crate) fn contains(&self, position: bevy::prelude::Vec3) -> bool {
+        use crate::streaming::{creation_rotation_to_bevy, creation_to_bevy};
+        use bevy::prelude::Vec3;
+        let center = creation_to_bevy(Vec3::from_array(self.position));
+        let rotation = creation_rotation_to_bevy(self.rotation).inverse();
+        let half = creation_to_bevy(Vec3::from_array(self.half)).abs();
+        (rotation * (position - center)).abs().cmple(half).all()
+    }
 }
 
 /// A directional ambient block's 22 columns after `prefix`.
@@ -352,20 +365,39 @@ impl EnvironmentCatalog {
             })
             .into_iter()
             .collect();
-        let cell_flags = read(
-            connection,
-            "SELECT cell_id, data_flags FROM cell_environment",
-            "cell_environment",
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        );
-        // A separate read: a database converted without the `image_space_id` column still loads
-        // its flags, and reports the cell image space as missing.
-        let cell_image_spaces = read(
-            connection,
-            "SELECT cell_id, image_space_id FROM cell_environment",
-            "cell_environment.image_space_id",
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        );
+        let cell_env_columns = table_column_names(connection, "cell_environment");
+        let (cell_flags, cell_image_spaces) = if cell_env_columns.iter().any(|c| c == "data_flags")
+            && cell_env_columns.iter().any(|c| c == "image_space_id")
+        {
+            let mut flags = HashMap::new();
+            let mut spaces = HashMap::new();
+            for (cell_id, data_flags, image_space_id) in read_rows(
+                connection,
+                "SELECT cell_id, data_flags, image_space_id FROM cell_environment",
+                "cell_environment",
+                |row| Ok((row.get::<_, u32>(0)?, row.get(1)?, row.get(2)?)),
+            ) {
+                flags.insert(cell_id, data_flags);
+                spaces.insert(cell_id, image_space_id);
+            }
+            (flags, spaces)
+        } else {
+            let cell_flags = read(
+                connection,
+                "SELECT cell_id, data_flags FROM cell_environment",
+                "cell_environment",
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            );
+            // A separate read: a database converted without the `image_space_id` column still loads
+            // its flags, and reports the cell image space as missing.
+            let cell_image_spaces = read(
+                connection,
+                "SELECT cell_id, image_space_id FROM cell_environment",
+                "cell_environment.image_space_id",
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            );
+            (cell_flags, cell_image_spaces)
+        };
         let exterior_cell_image_spaces = read_rows(
             connection,
             "SELECT c.worldspace_id, c.grid_x, c.grid_y, e.image_space_id FROM cells c \
@@ -414,38 +446,47 @@ impl EnvironmentCatalog {
                 ))
             },
         );
-        let image_spaces = read(
-            connection,
-            "SELECT id, eye_adaptation_speed, bloom_blur_radius, bloom_threshold, bloom_scale, \
-             receive_bloom_threshold, white, sunlight_scale, sky_scale, eye_adaptation_strength, \
-             saturation, brightness, contrast, tint_amount, tint_r, tint_g, tint_b FROM image_spaces",
-            "image_spaces",
-            |row| {
-                let tint = match (row.get(14)?, row.get(15)?, row.get(16)?) {
-                    (Some(r), Some(g), Some(b)) => Some([r, g, b]),
-                    _ => None,
-                };
-                Ok((
-                    row.get(0)?,
-                    ImageSpace {
-                        eye_adaptation_speed: row.get(1)?,
-                        bloom_blur_radius: row.get(2)?,
-                        bloom_threshold: row.get(3)?,
-                        bloom_scale: row.get(4)?,
-                        receive_bloom_threshold: row.get(5)?,
-                        white: row.get(6)?,
-                        sunlight_scale: row.get(7)?,
-                        sky_scale: row.get(8)?,
-                        eye_adaptation_strength: row.get(9)?,
-                        saturation: row.get(10)?,
-                        brightness: row.get(11)?,
-                        contrast: row.get(12)?,
-                        tint_amount: row.get(13)?,
-                        tint,
-                    },
-                ))
-            },
-        );
+        let image_space_columns = table_column_names(connection, "image_spaces");
+        let has_image_space_dof = ["dof_strength", "dof_distance", "dof_range"]
+            .iter()
+            .all(|col| image_space_columns.iter().any(|known| known == col));
+        let image_spaces = if has_image_space_dof {
+            read(
+                connection,
+                "SELECT id, eye_adaptation_speed, bloom_blur_radius, bloom_threshold, bloom_scale, \
+                 receive_bloom_threshold, white, sunlight_scale, sky_scale, eye_adaptation_strength, \
+                 saturation, brightness, contrast, tint_amount, tint_r, tint_g, tint_b, \
+                 dof_strength, dof_distance, dof_range FROM image_spaces",
+                "image_spaces",
+                |row| image_space_from_row(row, true),
+            )
+        } else {
+            let mut image_spaces = read(
+                connection,
+                "SELECT id, eye_adaptation_speed, bloom_blur_radius, bloom_threshold, bloom_scale, \
+                 receive_bloom_threshold, white, sunlight_scale, sky_scale, eye_adaptation_strength, \
+                 saturation, brightness, contrast, tint_amount, tint_r, tint_g, tint_b FROM image_spaces",
+                "image_spaces",
+                |row| image_space_from_row(row, false),
+            );
+            // Older packs can still supply HDR values without the DNAM columns.
+            for (id, depth_of_field) in read_rows(
+                connection,
+                "SELECT id, dof_strength, dof_distance, dof_range FROM image_spaces",
+                "image_spaces DNAM",
+                |row| {
+                    Ok((
+                        row.get::<_, u32>(0)?,
+                        [row.get(1)?, row.get(2)?, row.get(3)?, None],
+                    ))
+                },
+            ) {
+                if let Some(image_space) = image_spaces.get_mut(&id) {
+                    image_space.depth_of_field = depth_of_field;
+                }
+            }
+            image_spaces
+        };
         let parent_worlds = read(
             connection,
             "SELECT id, parent_world FROM worldspaces WHERE parent_world IS NOT NULL",
@@ -485,11 +526,20 @@ impl EnvironmentCatalog {
             climate_weathers.len()
         );
         let mut room_bounds: HashMap<u32, Vec<RoomBound>> = HashMap::new();
+        let room_image_space_column = if connection
+            .prepare("SELECT image_space_id FROM room_bounds LIMIT 0")
+            .is_ok()
+        {
+            "image_space_id"
+        } else {
+            "NULL"
+        };
         for (cell, room) in read_rows(
             connection,
-            "SELECT cell_id, ref_id, pos_x, pos_y, pos_z, rot_x, rot_y, rot_z, half_x, half_y, \
-             half_z, lighting_template_id FROM room_bounds \
-             WHERE lighting_template_id IS NOT NULL ORDER BY ref_id",
+            &format!(
+                "SELECT cell_id, ref_id, pos_x, pos_y, pos_z, rot_x, rot_y, rot_z, half_x, half_y, \
+                 half_z, lighting_template_id, {room_image_space_column} FROM room_bounds ORDER BY ref_id"
+            ),
             "room_bounds",
             |row| {
                 let f = |index: usize| row.get::<_, f64>(index).map(|value| value as f32);
@@ -501,6 +551,7 @@ impl EnvironmentCatalog {
                         rotation: [f(5)?, f(6)?, f(7)?],
                         half: [f(8)?, f(9)?, f(10)?],
                         lighting_template: row.get(11)?,
+                        image_space: row.get(12)?,
                     },
                 ))
             },
@@ -525,7 +576,7 @@ impl EnvironmentCatalog {
         }
     }
 
-    /// The cell's room markers that carry a lighting template, in `ref_id` order.
+    /// The cell's room markers in reference ID order.
     pub fn room_bounds(&self, cell_id: u32) -> &[RoomBound] {
         self.room_bounds.get(&cell_id).map_or(&[], Vec::as_slice)
     }
@@ -818,10 +869,42 @@ const WEATHER_LINK_COLUMNS: [&str; 8] = [
 /// Other published `weathers` columns, read after the links.
 const WEATHER_EXTRA_COLUMNS: [&str; 1] = ["disabled_cloud_layers"];
 
-/// The names `weathers` actually has. Empty when the table is absent.
-fn weather_column_names(connection: &Connection) -> Vec<String> {
-    let Ok(mut statement) = connection.prepare("SELECT name FROM pragma_table_info('weathers')")
-    else {
+fn image_space_from_row(row: &Row<'_>, with_dof: bool) -> rusqlite::Result<(u32, ImageSpace)> {
+    let tint = match (row.get(14)?, row.get(15)?, row.get(16)?) {
+        (Some(r), Some(g), Some(b)) => Some([r, g, b]),
+        _ => None,
+    };
+    let depth_of_field = if with_dof {
+        [row.get(17)?, row.get(18)?, row.get(19)?, None]
+    } else {
+        [None; 4]
+    };
+    Ok((
+        row.get(0)?,
+        ImageSpace {
+            eye_adaptation_speed: row.get(1)?,
+            bloom_blur_radius: row.get(2)?,
+            bloom_threshold: row.get(3)?,
+            bloom_scale: row.get(4)?,
+            receive_bloom_threshold: row.get(5)?,
+            white: row.get(6)?,
+            sunlight_scale: row.get(7)?,
+            sky_scale: row.get(8)?,
+            eye_adaptation_strength: row.get(9)?,
+            saturation: row.get(10)?,
+            brightness: row.get(11)?,
+            contrast: row.get(12)?,
+            tint_amount: row.get(13)?,
+            tint,
+            depth_of_field,
+        },
+    ))
+}
+
+/// The names `table` actually has. Empty when the table is absent.
+fn table_column_names(connection: &Connection, table: &str) -> Vec<String> {
+    let sql = format!("SELECT name FROM pragma_table_info('{table}')");
+    let Ok(mut statement) = connection.prepare(&sql) else {
         return Vec::new();
     };
     let Ok(rows) = statement.query_map([], |row| row.get::<_, String>(0)) else {
@@ -833,7 +916,7 @@ fn weather_column_names(connection: &Connection) -> Vec<String> {
 fn read_weathers(connection: &Connection) -> HashMap<u32, Weather> {
     // The `DATA` columns and the links are additive: a database converted before them reads
     // NULL and every consumer keeps its fallback, as with the other optional environment tables.
-    let known = weather_column_names(connection);
+    let known = table_column_names(connection, "weathers");
     let column = |name: &str| {
         if known.iter().any(|known| known == name) {
             name.to_owned()
@@ -1441,5 +1524,48 @@ mod tests {
         assert!(!catalog.worldspace_no_grass(4));
         assert!(!catalog.worldspace_no_grass(5));
         assert!(!catalog.worldspace_no_grass(99));
+    }
+
+    #[test]
+    fn single_pass_cell_environment_and_image_spaces_match_reduced_schemas() {
+        let full = Connection::open_in_memory().unwrap();
+        converter::esm::exporter::create_tables(&full).unwrap();
+        full.execute_batch(
+            "INSERT INTO cell_environment(cell_id, data_flags, image_space_id) VALUES (10, 3, 200);
+             INSERT INTO image_spaces(id, saturation, dof_strength, dof_distance, dof_range)
+             VALUES (200, 1.25, 0.5, 100.0, 250.0);",
+        )
+        .unwrap();
+        let full_catalog = EnvironmentCatalog::from_connection(&full);
+        assert_eq!(full_catalog.cell_flags(10), Some(3));
+        assert_eq!(full_catalog.cell_image_space(10), Some(Some(200)));
+        let imgs = full_catalog.image_space(200).unwrap();
+        assert_eq!(imgs.saturation, Some(1.25));
+        assert_eq!(
+            imgs.depth_of_field,
+            [Some(0.5), Some(100.0), Some(250.0), None]
+        );
+
+        let reduced = Connection::open_in_memory().unwrap();
+        reduced
+            .execute_batch(
+                "CREATE TABLE cell_environment(cell_id INTEGER PRIMARY KEY, data_flags INTEGER);
+                 INSERT INTO cell_environment VALUES (10, 3);
+                 CREATE TABLE image_spaces(
+                     id INTEGER PRIMARY KEY, eye_adaptation_speed REAL, bloom_blur_radius REAL,
+                     bloom_threshold REAL, bloom_scale REAL, receive_bloom_threshold REAL,
+                     white REAL, sunlight_scale REAL, sky_scale REAL, eye_adaptation_strength REAL,
+                     saturation REAL, brightness REAL, contrast REAL, tint_amount REAL,
+                     tint_r REAL, tint_g REAL, tint_b REAL
+                 );
+                 INSERT INTO image_spaces(id, saturation) VALUES (200, 1.25);",
+            )
+            .unwrap();
+        let reduced_catalog = EnvironmentCatalog::from_connection(&reduced);
+        assert_eq!(reduced_catalog.cell_flags(10), Some(3));
+        assert_eq!(reduced_catalog.cell_image_space(10), None);
+        let reduced_imgs = reduced_catalog.image_space(200).unwrap();
+        assert_eq!(reduced_imgs.saturation, Some(1.25));
+        assert_eq!(reduced_imgs.depth_of_field, [None; 4]);
     }
 }

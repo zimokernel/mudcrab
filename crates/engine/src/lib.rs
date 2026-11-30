@@ -37,9 +37,13 @@ mod live_console;
 mod matched_route;
 pub mod mesh_preparation_retry;
 pub mod metrics;
+#[cfg(test)]
+mod movement_speed_guard_tests;
+pub mod movement_speeds;
 pub mod nif_depth;
 pub mod nif_material;
 pub mod object_materials;
+pub mod open_file_limit;
 pub mod output_scale;
 pub mod pacing;
 pub mod papyrus_host;
@@ -61,6 +65,7 @@ pub mod retail_hdr_chain;
 #[cfg(test)]
 mod retail_hdr_gpu_tests;
 mod retail_hdr_render;
+mod retail_image_space;
 pub mod retail_lighting;
 #[cfg(test)]
 mod retail_lighting_gpu_tests;
@@ -89,6 +94,7 @@ mod terrain_normal;
 pub mod terrain_upload;
 #[cfg(test)]
 mod test_support;
+pub mod texture_binding;
 pub mod texture_fallback;
 pub mod tone_mapping;
 mod underwater;

@@ -1,6 +1,7 @@
 use super::{
-    ActiveSpace, MergedTerrainCoverage, RenderOrigin, StreamingCommitBudget, StreamingMetrics,
-    StreamingWorld, TerrainCoverage, TerrainSurfaceReady, requests,
+    ActiveSpace, HiddenTerrainQuadrants, MergedTerrainCoverage, RenderOrigin,
+    StreamingCommitBudget, StreamingMetrics, StreamingWorld, TerrainCoverage, TerrainSurfaceReady,
+    requests,
 };
 use crate::{
     config::{EngineConfig, TerrainLodDistances},
@@ -34,6 +35,9 @@ const LOD_RESPONSE_SCAN_LIMIT: usize = 32;
 const LOD_CHUNK_MAX_RETRIES: u8 = 3;
 const LOD_CHUNK_RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 const LOD_CHUNK_RETRY_MAX_DELAY: Duration = Duration::from_secs(4);
+const MAX_IN_FLIGHT_TERRAIN_BATCH_TASKS: usize = 32;
+const TERRAIN_BATCH_FRAME_BUDGET_MICROS: u64 = 4_000;
+const TERRAIN_BATCH_FINALIZE_MAX_PATCHES_PER_FRAME: usize = 4_096;
 
 #[path = "terrain_batching.rs"]
 pub(crate) mod terrain_batching;
@@ -336,6 +340,7 @@ pub(super) fn plan_lod_chunks(
     mut metrics: ResMut<StreamingMetrics>,
     mut profiler: ResMut<ProfilingState>,
     runtime: Option<Res<super::runtime::StreamingRuntime>>,
+    loading_phase: Option<Res<super::LoadingPhase>>,
     mut previous_distances: Local<Option<crate::config::TerrainLodDistances>>,
 ) {
     let started = Instant::now();
@@ -440,12 +445,19 @@ pub(super) fn plan_lod_chunks(
     enqueue_due_lod_retries(&mut streaming, Instant::now());
     budget.reserve_for_lod(
         streaming.has_queued_chunks(),
-        runtime
-            .as_ref()
-            .and_then(|runtime| runtime.decision)
-            .map_or(config.max_cell_commits_per_frame, |decision| {
-                decision.budgets.max_cell_commits
-            }),
+        if loading_phase
+            .as_deref()
+            .is_some_and(super::LoadingPhase::is_active)
+        {
+            usize::MAX
+        } else {
+            runtime
+                .as_ref()
+                .and_then(|runtime| runtime.decision)
+                .map_or(config.max_cell_commits_per_frame, |decision| {
+                    decision.budgets.max_cell_commits
+                })
+        },
     );
     update_counts(&streaming, &mut metrics, &mut profiler);
     profiler.record_elapsed("lod/plan", started);
@@ -543,7 +555,7 @@ pub(super) fn collect_lod_chunks(
             });
     }
     while budget.remaining > 0 {
-        if budget.elapsed_limit_reached(runtime.as_deref()) {
+        if budget.elapsed_limit_reached(runtime.as_deref(), &config) {
             break;
         }
         let Some((generation, metadata, retry_attempt)) = streaming.pending_chunks.pop_front()
@@ -758,8 +770,27 @@ pub(super) fn track_lod_readiness(
     if noise.loading(&asset_server) {
         return;
     }
-    // A failed noise load leaves the chunks on their original materials.
-    let noise_image = noise.loaded(&asset_server);
+    // A failed or dimension-mismatched noise load leaves the chunks on their original materials.
+    let noise_image = noise.loaded(&asset_server).filter(|handle| {
+        let Some(image) = images.get(handle) else {
+            return true;
+        };
+        match crate::texture_binding::check_image(
+            image,
+            crate::texture_binding::TextureSlotExpectation::FLAT_2D_LINEAR,
+        ) {
+            Ok(()) => true,
+            Err(mismatch) => {
+                crate::texture_binding::report_mismatch(
+                    "terrain_lod",
+                    "terrain_lod.land_noise",
+                    &crate::texture_binding::texture_path_label(handle),
+                    &mismatch,
+                );
+                false
+            }
+        }
+    });
     for (entity, root, mut pending) in &mut pending_chunks {
         let Some(asset) = pending.asset.clone() else {
             continue;
@@ -883,7 +914,7 @@ pub(super) fn track_lod_readiness(
                             noisy_materials.add(NoisyTerrainLodMaterial {
                                 base: base.clone(),
                                 extension: LandNoise {
-                                    image: image.clone(),
+                                    image: Some(image.clone()),
                                 },
                             })
                         });
@@ -945,9 +976,8 @@ type DrawnMergedTerrain = (
     Without<SwapWaiting>,
 );
 
-/// Batching shares the streaming commit budget. Until its turn, a ready chunk keeps drawing its
-/// original quadrant meshes. One chunk is the smallest atomic conversion and can exceed the time
-/// allowance; its actual work is charged and reported before the frame's budget is finalized.
+/// Batching shares the streaming commit time budget and offloads `Mesh::merge` onto
+/// `AsyncComputeTaskPool`. Multiple prepared chunks can install per frame within the time budget.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn batch_ready_lod_chunks(
     mut commands: Commands,
@@ -964,11 +994,18 @@ pub(super) fn batch_ready_lod_chunks(
         &LodChunkRoot,
         &terrain_batching::PendingLodTerrainBatching,
     )>,
+    mut in_flight: Query<(
+        Entity,
+        &LodChunkRoot,
+        &mut terrain_batching::LodTerrainBatchTask,
+    )>,
     mut streaming: ResMut<LodStreaming>,
     mut profiler: ResMut<ProfilingState>,
 ) {
     streaming.terrain_batch_commit_used = false;
-    let pending_cpu = pending.iter().len();
+    let pending_dispatch = pending.iter().len();
+    let mut in_flight_count = in_flight.iter().len();
+    let pending_cpu = pending_dispatch + in_flight_count;
     let pending_gpu = activation.pending_count();
     // Derived batches retain source scene assets and allocate additional meshes outside the
     // scene-admission ledger. While request controls are enabled, the original hierarchy stays
@@ -985,6 +1022,11 @@ pub(super) fn batch_ready_lod_chunks(
                 .entity(entity)
                 .remove::<terrain_batching::PendingLodTerrainBatching>();
         }
+        for (entity, _, _) in &in_flight {
+            commands
+                .entity(entity)
+                .remove::<terrain_batching::LodTerrainBatchTask>();
+        }
         record_terrain_batch_progress(&mut streaming, &mut profiler, 0, pending_gpu);
         return;
     }
@@ -995,56 +1037,142 @@ pub(super) fn batch_ready_lod_chunks(
                 .entity(entity)
                 .remove::<terrain_batching::PendingLodTerrainBatching>();
         }
+        for (entity, _, _) in &in_flight {
+            commands
+                .entity(entity)
+                .remove::<terrain_batching::LodTerrainBatchTask>();
+        }
         return;
     }
-    if !terrain_batch_budget_available(&budget, config.max_commit_micros_per_frame) {
+    if !terrain_batch_time_available(&budget, config.max_commit_micros_per_frame) {
         return;
     }
-    // The generation and key ordering gives a stable oldest-first cadence for arrived chunks.
-    let Some((entity, root, queued)) = pending
-        .iter()
-        .min_by_key(|(_, root, _)| (root.generation, root.key))
-    else {
-        return;
-    };
+
     let started = Instant::now();
-    match preparation.prepare(
-        entity,
-        &queued.patches,
-        &children,
-        &names,
-        &mesh_handles,
-        &meshes,
-    ) {
-        Ok(batches) => {
-            streaming.terrain_batch_prepared_chunks += 1;
-            profiler.increment("lod/terrain_batch_chunks_prepared", 1);
-            profiler.increment("lod/terrain_batches_created", batches.len() as u64);
-            terrain_batching::install(
-                entity,
-                queued.source.clone(),
-                batches,
-                &children,
-                &mut commands,
-                &mut meshes,
-                preparation.upload_readiness(),
-            );
-            streaming.submission_dirty = true;
+    let batch_budget_micros = config
+        .max_commit_micros_per_frame
+        .min(TERRAIN_BATCH_FRAME_BUDGET_MICROS);
+
+    let mut finished: Vec<_> = in_flight
+        .iter()
+        .filter_map(|(entity, root, task)| {
+            task.task
+                .as_ref()
+                .is_some_and(Task::is_finished)
+                .then_some((root.generation, root.key, entity))
+        })
+        .collect();
+    finished.sort_unstable();
+
+    let mut installed_or_failed = 0usize;
+    let mut committed = 0u64;
+    for (_, key, entity) in finished {
+        if installed_or_failed > 0
+            && (started.elapsed().as_micros() >= u128::from(batch_budget_micros)
+                || !terrain_batch_time_available(&budget, config.max_commit_micros_per_frame))
+        {
+            break;
         }
-        Err(reason) => {
-            streaming.terrain_batch_fallback_chunks += 1;
-            debug!(?root.key, %reason, "terrain LOD keeps its original scene hierarchy");
-            profiler.increment("lod/terrain_batch_fallback_chunks", 1);
+        let Ok((_, _, mut task)) = in_flight.get_mut(entity) else {
+            continue;
+        };
+        let source = task.source.clone();
+        let prepared_visibility_revision = task.visibility_revision;
+        let Some(completed) = task.task.take() else {
+            continue;
+        };
+        match block_on(completed) {
+            Ok(batches) => {
+                streaming.terrain_batch_prepared_chunks += 1;
+                profiler.increment("lod/terrain_batch_chunks_prepared", 1);
+                profiler.increment("lod/terrain_batches_created", batches.len() as u64);
+                terrain_batching::install(
+                    entity,
+                    source,
+                    batches,
+                    &children,
+                    &mut commands,
+                    &mut meshes,
+                    preparation.upload_readiness(),
+                );
+                streaming.submission_dirty = true;
+                if prepared_visibility_revision != streaming.visibility_revision {
+                    streaming.visibility_dirty = true;
+                }
+                budget.commits = budget.commits.saturating_add(1);
+                committed += 1;
+            }
+            Err(reason) => {
+                streaming.terrain_batch_fallback_chunks += 1;
+                debug!(?key, %reason, "terrain LOD keeps its original scene hierarchy");
+                profiler.increment("lod/terrain_batch_fallback_chunks", 1);
+            }
         }
+        commands
+            .entity(entity)
+            .remove::<terrain_batching::LodTerrainBatchTask>();
+        in_flight_count = in_flight_count.saturating_sub(1);
+        installed_or_failed += 1;
     }
-    commands
-        .entity(entity)
-        .remove::<terrain_batching::PendingLodTerrainBatching>();
-    budget.remaining -= 1;
-    budget.commits = budget.commits.saturating_add(1);
-    streaming.terrain_batch_commit_used = true;
-    profiler.increment("lod/terrain_batch_chunks_committed", 1);
-    profiler.record_elapsed("lod/terrain_batch_commit", started);
+
+    let mut queued: Vec<_> = pending
+        .iter()
+        .map(|(entity, root, _)| (root.generation, root.key, entity))
+        .collect();
+    queued.sort_unstable();
+
+    let mut dispatched_or_failed = 0usize;
+    for (_, key, entity) in queued {
+        if in_flight_count >= MAX_IN_FLIGHT_TERRAIN_BATCH_TASKS {
+            break;
+        }
+        if (installed_or_failed > 0 || dispatched_or_failed > 0)
+            && (started.elapsed().as_micros() >= u128::from(batch_budget_micros)
+                || !terrain_batch_time_available(&budget, config.max_commit_micros_per_frame))
+        {
+            break;
+        }
+        let Ok((_, _, item)) = pending.get(entity) else {
+            continue;
+        };
+        match preparation.start_task(
+            entity,
+            item.source.clone(),
+            streaming.visibility_revision,
+            &item.patches,
+            &children,
+            &names,
+            &mesh_handles,
+            &meshes,
+        ) {
+            Ok(task) => {
+                commands
+                    .entity(entity)
+                    .remove::<terrain_batching::PendingLodTerrainBatching>()
+                    .insert(task);
+                in_flight_count += 1;
+            }
+            Err(reason) => {
+                streaming.terrain_batch_fallback_chunks += 1;
+                debug!(?key, %reason, "terrain LOD keeps its original scene hierarchy");
+                profiler.increment("lod/terrain_batch_fallback_chunks", 1);
+                commands
+                    .entity(entity)
+                    .remove::<terrain_batching::PendingLodTerrainBatching>();
+            }
+        }
+        dispatched_or_failed += 1;
+    }
+
+    let remaining_cpu = pending_dispatch.saturating_sub(dispatched_or_failed) + in_flight_count;
+    record_terrain_batch_progress(&mut streaming, &mut profiler, remaining_cpu, pending_gpu);
+    if committed > 0 {
+        streaming.terrain_batch_commit_used = true;
+        profiler.increment("lod/terrain_batch_chunks_committed", committed);
+    }
+    if installed_or_failed > 0 || dispatched_or_failed > 0 {
+        profiler.record_elapsed("lod/terrain_batch_commit", started);
+    }
 }
 
 fn record_terrain_batch_progress(
@@ -1084,8 +1212,8 @@ fn record_terrain_batch_progress(
     }
 }
 
-fn terrain_batch_budget_available(budget: &StreamingCommitBudget, max_micros: u64) -> bool {
-    budget.remaining != 0 && budget.frame_started.elapsed().as_micros() < u128::from(max_micros)
+fn terrain_batch_time_available(budget: &StreamingCommitBudget, max_micros: u64) -> bool {
+    budget.frame_started.elapsed().as_micros() < u128::from(max_micros)
 }
 
 /// One terrain patch that is ready to draw, as the index remembers it.
@@ -1253,15 +1381,28 @@ fn apply_quadrant_selection(
     !quadrant.is_empty()
 }
 
+#[derive(bevy::ecs::system::SystemParam)]
+pub(super) struct LodVisibilityRemovals<'w, 's> {
+    coverage: RemovedComponents<'w, 's, TerrainCoverage>,
+    readiness: RemovedComponents<'w, 's, TerrainSurfaceReady>,
+    merged: RemovedComponents<'w, 's, MergedTerrainCoverage>,
+    drawn_swaps: RemovedComponents<'w, 's, SwapWaiting>,
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+pub(super) struct HiddenTerrainState<'w, 's> {
+    removed: RemovedComponents<'w, 's, HiddenTerrainQuadrants>,
+    added: Query<'w, 's, (), Added<HiddenTerrainQuadrants>>,
+    quadrants: Query<'w, 's, &'static HiddenTerrainQuadrants>,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn update_terrain_lod_visibility(
     config: Res<EngineConfig>,
     origin: Res<RenderOrigin>,
     camera: Query<&Transform, With<StreamingCamera>>,
-    mut removed_coverage: RemovedComponents<TerrainCoverage>,
-    mut removed_readiness: RemovedComponents<TerrainSurfaceReady>,
-    mut removed_merged: RemovedComponents<MergedTerrainCoverage>,
-    mut drawn_swaps: RemovedComponents<SwapWaiting>,
+    mut removals: LodVisibilityRemovals,
+    mut hidden_terrain: HiddenTerrainState,
     mut streaming: ParamSet<(Res<LodStreaming>, ResMut<LodStreaming>)>,
     ready_patches: Query<
         (Entity, &TerrainCoverage, Has<super::TerrainPatch>),
@@ -1285,7 +1426,7 @@ pub(super) fn update_terrain_lod_visibility(
     // vouches for leave the index quietly; any other coverage/readiness removal is a real
     // semantic invalidation, and absent events cannot leak tracking.
     let mut real_removals = false;
-    for entity in removed_coverage.read().chain(removed_readiness.read()) {
+    for entity in removals.coverage.read().chain(removals.readiness.read()) {
         let expected = replaced_sources.contains(&entity);
         if !expected {
             real_removals = true;
@@ -1317,23 +1458,26 @@ pub(super) fn update_terrain_lod_visibility(
         );
     }
     let batches_removed = batches.removed();
+    let merged_removed = removals.merged.read().count() != 0;
+    let hidden_changed =
+        !hidden_terrain.added.is_empty() || hidden_terrain.removed.read().count() != 0;
+    // Every surface the bridge confirms drawn leaves the waiting set; only a merged cell's
+    // completion changes what this pass decides. Read in full, so no event is left for next frame.
+    let merged_drawn = removals
+        .drawn_swaps
+        .read()
+        .filter(|entity| merged_full_detail.contains(*entity))
+        .count()
+        != 0;
+    let merged_changed = merged_removed || merged_drawn || hidden_changed;
     let Ok(camera) = camera.single() else {
-        if real_removals || batches_removed {
+        if real_removals || batches_removed || merged_changed {
             streaming.p1().visibility_dirty = true;
         }
         return;
     };
     let camera_grid = streaming_center(config.acceptance_screenshot.is_some(), origin.0, camera);
     let upload_completed = batches.upload_completed();
-    let merged_removed = removed_merged.read().count() != 0;
-    // Every surface the bridge confirms drawn leaves the waiting set; only a merged cell's
-    // completion changes what this pass decides. Read in full, so no event is left for next frame.
-    let merged_drawn = drawn_swaps
-        .read()
-        .filter(|entity| merged_full_detail.contains(*entity))
-        .count()
-        != 0;
-    let merged_changed = merged_removed || merged_drawn;
     let grid_origin = streaming.p0().grid_origin;
     let (force_apply, camera_moved, radius_changed) = {
         let state = streaming.p0();
@@ -1382,10 +1526,16 @@ pub(super) fn update_terrain_lod_visibility(
         }
 
         // Every quadrant a drawn merged cell covers is full detail, whether or not it holds LOD
-        // patches of its own.
+        // patches of its own. Quadrants hidden by `XCLC` land-hide flags without a `TerrainPatch`
+        // or `MergedTerrainCoverage` are covered as well so LOD tiles do not show near the player.
         let merged_full: HashSet<(IVec2, u8)> = merged_full_detail
             .iter()
             .flat_map(|coverage| (0..4u8).map(move |quadrant| (coverage.grid, quadrant)))
+            .chain(hidden_terrain.quadrants.iter().flat_map(|coverage| {
+                (0..4u8)
+                    .filter(move |&quadrant| (coverage.mask & (1 << quadrant)) != 0)
+                    .map(move |quadrant| (coverage.grid, quadrant))
+            }))
             .collect();
         let index = &mut *index;
         let changed = std::mem::take(&mut index.changed);
@@ -1479,21 +1629,29 @@ pub(super) fn update_terrain_lod_visibility(
         profiler.record_elapsed("lod/terrain_batch_upload_activation", upload_started);
     }
 
-    // Initial hierarchy transfer is a shared-budget commit AFTER current semantic masks have
-    // superseded any stale immutable IDs. CPU preparation and transfer share one slot per frame.
+    // Initial hierarchy transfer is a budgeted commit AFTER current semantic masks have
+    // superseded any stale immutable IDs. Multiple uploaded chunks can finalize per frame
+    // within the commit time and despawn budget.
     let mut activated = false;
     if let Some(budget) = budget.as_deref_mut() {
         let mut state = streaming.p1();
-        if !state.terrain_batch_commit_used
-            && terrain_batch_budget_available(budget, config.max_commit_micros_per_frame)
-        {
+        if terrain_batch_time_available(budget, config.max_commit_micros_per_frame) {
             let activation_started = Instant::now();
-            if batches.finalize_one(&mut state.replaced_source_quadrants) {
+            let finalize_budget_micros = config
+                .max_commit_micros_per_frame
+                .min(TERRAIN_BATCH_FRAME_BUDGET_MICROS);
+            let finalized = batches.finalize_within_budget(
+                &mut state.replaced_source_quadrants,
+                budget.frame_started,
+                config.max_commit_micros_per_frame,
+                finalize_budget_micros,
+                TERRAIN_BATCH_FINALIZE_MAX_PATCHES_PER_FRAME,
+            );
+            if finalized > 0 {
                 state.terrain_batch_commit_used = true;
-                state.terrain_batch_activated_chunks += 1;
-                budget.remaining -= 1;
-                budget.commits = budget.commits.saturating_add(1);
-                profiler.increment("lod/terrain_batch_chunks_activated", 1);
+                state.terrain_batch_activated_chunks += finalized as u64;
+                budget.commits = budget.commits.saturating_add(finalized);
+                profiler.increment("lod/terrain_batch_chunks_activated", finalized as u64);
                 profiler.record_elapsed("lod/terrain_batch_activation", activation_started);
                 activated = true;
             } else {
@@ -3887,5 +4045,65 @@ mod tests {
                 "an unloaded cell falls back to its LOD land"
             );
         }
+    }
+
+    #[test]
+    fn hidden_terrain_quadrants_suppress_near_lod_tiles_without_a_terrain_patch() {
+        let mut seam = SeamWorld::new();
+        let lod: Vec<_> = (0..4)
+            .map(|quadrant| seam.lod_quadrant(IVec2::ZERO, quadrant))
+            .collect();
+        seam.world.spawn(HiddenTerrainQuadrants {
+            grid: IVec2::ZERO,
+            mask: 0x04,
+        });
+        seam.run();
+        assert_eq!(seam.visibility(lod[2]), Visibility::Hidden);
+        for quadrant in [0usize, 1, 3] {
+            assert_eq!(seam.visibility(lod[quadrant]), Visibility::Inherited);
+        }
+
+        let all_hidden_grid = IVec2::new(1, 0);
+        let lod_all: Vec<_> = (0..4)
+            .map(|quadrant| seam.lod_quadrant(all_hidden_grid, quadrant))
+            .collect();
+        let root = seam
+            .world
+            .spawn(HiddenTerrainQuadrants {
+                grid: all_hidden_grid,
+                mask: 0x0F,
+            })
+            .id();
+        seam.run();
+        for entity in &lod_all {
+            assert_eq!(seam.visibility(*entity), Visibility::Hidden);
+        }
+        seam.world.entity_mut(root).despawn();
+        seam.run();
+        for entity in &lod_all {
+            assert_eq!(seam.visibility(*entity), Visibility::Inherited);
+        }
+
+        let camera = seam
+            .world
+            .query_filtered::<Entity, With<StreamingCamera>>()
+            .single(&seam.world)
+            .unwrap();
+        seam.world.entity_mut(camera).despawn();
+        seam.world.spawn(HiddenTerrainQuadrants {
+            grid: IVec2::ZERO,
+            mask: 0x01,
+        });
+        seam.run();
+        assert!(
+            seam.world.resource::<LodStreaming>().visibility_dirty,
+            "hidden-quadrant changes while camera is absent must mark visibility dirty"
+        );
+        seam.world.spawn((
+            StreamingCamera,
+            Transform::from_xyz(CELL_SIZE * 0.5, 0.0, -CELL_SIZE * 0.5),
+        ));
+        seam.run();
+        assert_eq!(seam.visibility(lod[0]), Visibility::Hidden);
     }
 }

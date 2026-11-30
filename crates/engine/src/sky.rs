@@ -759,7 +759,7 @@ fn apply_sky(
 ) {
     let adjusted_palette = scaled_palette(&palette, settings.as_deref());
     let look = retail.look();
-    // Under `skyrim` the frame clears to `k x` the fog far colour (SPEC-1 section 8.1).
+    // SPEC-2 amendment: the `skyrim` clear uses fog far colour multiplied by 0.83332998.
     let sky_clear = match look {
         FogLook::Mudcrab => adjusted_palette.clear_colour(*space),
         FogLook::Retail => retail.clear_colour(&adjusted_palette, *space),
@@ -1019,6 +1019,7 @@ fn apply_fog(
     underwater: Res<crate::underwater::UnderwaterState>,
     profile: Option<Res<crate::visual_profile::VisualProfile>>,
     interior_retail_fog: Option<Res<crate::world::environment::interior::InteriorRetailFog>>,
+    config: Option<Res<crate::config::EngineConfig>>,
 ) {
     let fog_on = settings.as_deref().is_none_or(|settings| settings.fog);
     let look = profile
@@ -1068,6 +1069,16 @@ fn apply_fog(
         }
         _ => None,
     };
+    if let Some(config) = config.as_deref()
+        && let Some(pass) = wanted_pass
+    {
+        let no_fog = crate::retail_fog::RetailFogPass::without_fog();
+        if !config.retail_hdr.sao_apply_fog || pass == no_fog {
+            // STAND-IN(#361): leave the scene in place when both effects are off.
+            // The output encoding of the generic copy in SPEC-2 section 3 is unverified.
+            wanted_pass = config.retail_hdr.sao_enabled.then_some(no_fog);
+        }
+    }
     for (camera, current, current_pass) in &cameras {
         if current_pass != wanted_pass.as_ref() {
             match wanted_pass {
@@ -1485,6 +1496,7 @@ mod tests {
                 layers: vec![],
                 water_height: Some(0.0),
                 water_type_form_id: None,
+                land_hide_flags: 0,
             },
         )
         .expect("complete flat water body");
@@ -1610,15 +1622,21 @@ mod tests {
                  INSERT INTO cell_lighting(cell_id,xcll_size,inherit_flags,fog_near_r,
                     fog_near_g,fog_near_b,fog_near,fog_far,fog_max)
                  VALUES(77,92,0,31,52,46,100.0,4000.0,1.0);
-                 INSERT INTO lighting_templates(id,fog_near_r,fog_near_g,fog_near_b)
-                 VALUES(88,7,8,9);
+                 INSERT INTO lighting_templates(id,fog_near_r,fog_near_g,fog_near_b,fog_near,fog_far)
+                 VALUES(88,7,8,9,200.0,3000.0);
                  INSERT INTO room_bounds(ref_id,cell_id,pos_x,pos_y,pos_z,rot_x,rot_y,rot_z,
                     half_x,half_y,half_z,lighting_template_id)
                  VALUES(99,77,1000,0,0,0,0,0,100,100,100,88);",
             )
             .unwrap();
         let mut app = App::new();
-        app.init_resource::<Assets<Mesh>>()
+        // The room blend counts game time and takes at most 1/6 s of a frame, so a room crossing
+        // below runs the frames its three seconds need.
+        app.add_plugins(bevy::time::TimePlugin)
+            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(
+                std::time::Duration::from_secs(4),
+            ))
+            .init_resource::<Assets<Mesh>>()
             .init_resource::<Assets<SkyMaterial>>()
             .init_resource::<SkyPalette>()
             .init_resource::<CameraSpace>()
@@ -1674,11 +1692,15 @@ mod tests {
             .get_mut::<Transform>(camera)
             .unwrap()
             .translation = Vec3::new(1000.0, 0.0, 0.0);
-        app.update();
+        // A room change blends over 3 s of game time (RF-LIGHT-CPU-024), at most 1/6 s a frame.
+        for _ in 0..25 {
+            app.update();
+        }
         assert_eq!(
             linear(&app),
-            Some((Color::srgb_u8(7, 8, 9), 100.0, 4000.0)),
-            "room fog colour in the crossing frame"
+            // The room template supplies the fog distances too (RF-LIGHT-CPU-023).
+            Some((Color::srgb_u8(7, 8, 9), 200.0, 3000.0)),
+            "room fog colour and distances after the blend"
         );
     }
 
@@ -2137,6 +2159,25 @@ mod tests {
         assert!(app.world().get::<RetailFogPass>(camera).is_none());
     }
 
+    #[test]
+    fn skyrim_selects_the_composite_from_sao_and_fog_settings() {
+        use crate::retail_fog::RetailFogPass;
+        let (mut app, camera) = skyrim_fog_app(crate::visual_profile::VisualProfile::Skyrim);
+        for (sao, fog) in [(true, true), (false, true), (true, false), (false, false)] {
+            let mut config = crate::config::EngineConfig::default();
+            config.retail_hdr.sao_enabled = sao;
+            config.retail_hdr.sao_apply_fog = fog;
+            app.insert_resource(config);
+            app.update();
+            let pass = app.world().get::<RetailFogPass>(camera);
+            if fog {
+                assert_eq!(pass.expect("fog composite").far(), 80_000.0);
+            } else {
+                assert_eq!(pass, sao.then_some(&RetailFogPass::without_fog()));
+            }
+        }
+    }
+
     /// The pass follows the same gates as the camera fog: interiors, the fog setting and water.
     #[test]
     fn the_composite_is_removed_inside_with_fog_off_and_under_water() {
@@ -2493,7 +2534,7 @@ mod tests {
         use crate::visual_profile::VisualProfile;
         let (mut app, sun) = lighting_app(VisualProfile::Skyrim, 12.0);
         let mut image_space = crate::retail_hdr::RetailImageSpace::default();
-        image_space.0.sunlight_scale = 2.5;
+        image_space.block.sunlight_scale = 2.5;
         app.insert_resource(image_space);
         app.update();
         let light = app.world().get::<DirectionalLight>(sun).unwrap();

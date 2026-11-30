@@ -410,7 +410,8 @@ text uses Windows-1252. Both record readers publish the same UTF-8 text:
   `DESC`, `RNAM` and others where the subrecord is unambiguous. This changed the legacy
   projection; version 4 introduced language/encoding. Version 5 also publishes every schema-declared
   projectile/hazard placement and its base model (#498). Version 6 adds the STAT MODS alternate-texture
-  table (`base_texture_swaps`). The in-house adapter is version 14.
+  table (`base_texture_swaps`) for `STAT`; version 7 adds its rows for every other base with a world
+  model. The in-house adapter is version 16.
   Version-3 retained proofs are accepted only for their historical English setting; all older
   metadata rebuilds use the configured language. Retained assets keep their independent proof.
 
@@ -2026,6 +2027,11 @@ is not a placed `DOOR` reference in a stored cell (an exterior cell needs its gr
 record decides: an override that removes `XTEL` removes the link. The `XTEL` flags word is not
 projected; it stays in `records.data`.
 
+The table keeps every placed load door, including references flagged Inaccessible (`REFR` header
+bit 8, `0x100`) and doors whose base `DOOR.FNAM` is Automatic (`0x02`) or Hidden (`0x04`). The engine
+applies those flags at runtime from `references.header_flags` and the base record's `records.data`,
+so a metadata rebuild is not needed to respect them.
+
 A full load-order export clears and rebuilds the table on every conversion, like the grass and
 room tables. Placement edits refresh links to and from edited doors in the same transaction.
 When a plugin placement layer edits a door, the projection reads its effective fields from
@@ -2049,6 +2055,10 @@ it through a `LEFT JOIN` on `references`, only when the table exists with every 
 | Door without `XTEL`, or with a malformed one | no row | scenery |
 | Destination cell has no resolvable record | no row | scenery |
 | Row with a NULL arrival value | n/a | not a load door |
+| Reference flagged Inaccessible (`references.header_flags & 0x100`) | row kept | not a load door |
+| Old database without `references.header_flags` | n/a | door stays usable, logs once |
+| Base `DOOR` flags (`FNAM`) | stay in `records.data` | engine reads them: Automatic crosses on touch, Hidden is carried on `LoadDoor` for local-map visibility |
+| Old database without `records.data`, or an unreadable `DOOR` record | n/a | flags unknown: plain prompt door, logs once |
 
 ---
 
@@ -2127,6 +2137,23 @@ template inheritance is not resolved for it, matching `QNAM` and `RNAM`. The col
 the first catalog export without a schema bump (`WORLD_DATABASE_SCHEMA_VERSION` stays 9):
 `create_tables` adds it to an older reused `actor_models`, and the engine probes for it, so a
 database without it still loads.
+
+**Height scale (runtime only).** The game draws a placed actor at its reference scale times the
+race height for its sex times the NPC's own height. The race height is `RACE/DATA` at offset 16
+(male) or 20 (female), a little-endian `f32`. The NPC height is `NPC_/NAM6`. The engine reads both
+from the `records` table when it opens the actor catalog, so no column is published and an existing
+pack with `actor_models` and `records` needs no reconversion. It follows the same Traits chain as
+race and sex, so the race, the sex and the height come from one NPC. Static Ghidra analysis of
+`0x1403c1e30` confirms `Use Traits` (bit 0) copies `height`
+(`docs/research/retail/q10-npc-templates.md`), though no formal `RF-` registry row is published yet.
+A broken, cyclic, or `LVLN` `Use Traits` chain yields no `NAM6` height (`1.0`). A missing race
+defaults only the race height to 1.0, and a missing `NAM6` defaults only the NPC height to 1.0
+(for example, a missing `NAM6` on a 0.65 race gives 0.65); a database without `records` gives a
+factor of 1.0. A non-finite or non-positive NPC product gives 1.0, and a composed scale that falls
+below the transform validation floor (`<= 1e-6` or `|det| <= 1e-8`) or overflows a usable reference
+scale falls back to the reference scale; both guards are engine policy and not retail behaviour.
+The engine also drops the X and Y rotation of an actor reference and keeps Z, as the game does. See
+`crates/engine/src/world/actor_scale.rs`.
 
 **Sex.** `NPC_/ACBS` bit 0 (`1` = female). A base with no `ACBS` defaults to male and records a
 `missing_acbs` diagnostic.
@@ -2348,7 +2375,11 @@ them.
 
 ### 20. Per-Base Texture Assignments (`base_texture_swaps`)
 
-Optional STAT MODS (alternate texture) projection; world schema version is unchanged.
+Optional alternate-texture projection of every base record with a world model; world schema
+version is unchanged. A record gives its `MODS` entries. `ARMO` gives the `MO2S` entries of its
+male world model, else the `MO4S` entries of its female one. Rows of bases other than `STAT` need
+in-house adapter 16 or legacy projection 7 (a metadata rebuild with `--reuse-assets`). A database
+without them keeps the base's own textures.
 
 ```sql
 CREATE TABLE base_texture_swaps (
@@ -2362,7 +2393,7 @@ CREATE TABLE base_texture_swaps (
 );
 ```
 
-IDs use the reader's resolved load-order numbering. Every MODS entry gets a row, in authored
+IDs use the reader's resolved load-order numbering. Every entry gets a row, in authored
 order (`position`); no entry is dropped or gated. `shape_index` is the signed 3D Index: retail
 keys entries by it, skips -1 and lets a later entry with the same index win (RF-TEX-001), and the
 index counts geometry leaves in a pre-order depth-first walk of the model (RF-TEX-002).

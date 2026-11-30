@@ -28,7 +28,9 @@ use bevy::{
     render::{
         RenderPlugin,
         pipelined_rendering::PipelinedRenderingPlugin,
-        render_resource::{Extent3d, TextureDimension, TextureFormat},
+        render_resource::{
+            Extent3d, TextureDimension, TextureFormat, TextureViewDescriptor, TextureViewDimension,
+        },
         settings::RenderCreation,
         view::screenshot::{Screenshot, ScreenshotCaptured},
     },
@@ -45,7 +47,14 @@ const SIZE: u32 = 65;
 /// Half precision keeps about three decimal digits below 1.
 const TOLERANCE: f32 = 1.5e-3;
 
+#[path = "retail_composite_gpu_tests.rs"]
+mod retail_composite_gpu_tests;
+
 fn app() -> App {
+    app_with(|_| {})
+}
+
+fn app_with(install: impl FnOnce(&mut App)) -> App {
     assert_eq!(
         std::env::var("MUDCRAB_RETAIL_PIXEL").as_deref(),
         Ok("1"),
@@ -71,6 +80,7 @@ fn app() -> App {
     .add_plugins((RetailFogPlugin, SkyPlugin))
     .insert_resource(ClearColor(Color::BLACK))
     .insert_resource(crate::visual_profile::VisualProfile::Skyrim);
+    install(&mut app);
     let deadline = Instant::now() + Duration::from_secs(20);
     while app.plugins_state() != PluginsState::Ready {
         assert!(
@@ -191,6 +201,8 @@ fn spawn_surface(app: &mut App, specular: bool, alpha_mode: AlphaMode) -> Entity
                 glossiness: 30.0,
                 specular,
                 emissive_multiple: 0.0,
+                alpha_reference: 0.0,
+                environment_scale: 0.0,
             }),
             ..default()
         });
@@ -345,6 +357,103 @@ fn retail_pixel_example_a_interior() {
     }
 }
 
+/// A 2 x 2 cube whose faces, in the order +X, -X, +Y, -Y, +Z, -Z, hold one colour each.
+fn cube(app: &mut App, faces: [[u8; 3]; 6]) -> Handle<Image> {
+    let mut image = Image::new(
+        Extent3d {
+            width: 2,
+            height: 2,
+            depth_or_array_layers: 6,
+        },
+        TextureDimension::D2,
+        faces
+            .iter()
+            .flat_map(|[r, g, b]| [[*r, *g, *b, 255]; 4])
+            .flatten()
+            .collect(),
+        TextureFormat::Rgba8Unorm,
+        RenderAssetUsages::default(),
+    );
+    image.texture_view_descriptor = Some(TextureViewDescriptor {
+        dimension: Some(TextureViewDimension::Cube),
+        ..default()
+    });
+    app.world_mut().resource_mut::<Assets<Image>>().add(image)
+}
+
+/// SPEC-1 section 9.2, technique 1: `L = A x Sum x vc + E x Sum`. A surface with a black diffuse
+/// map and a reflection of colour `c` draws the pixel of a plain surface of diffuse colour `c`
+/// with a white vertex colour: `E` takes no diffuse texel and no vertex colour. The surface
+/// faces up and is seen from above, so the reflection reads the cube's Creation +Z face.
+#[test]
+#[ignore = "needs a GPU adapter; run with MUDCRAB_RETAIL_PIXEL=1 and --ignored"]
+fn retail_pixel_environment_reflection() {
+    const COLOUR: [u8; 3] = [128, 64, 32];
+    // The common surface's normal alpha is 64, the mask when slot 5 is empty.
+    let scene = |environment: Option<(Option<u8>, f32)>| {
+        let mut app = app();
+        let entity = spawn_surface(&mut app, false, AlphaMode::Opaque);
+        let [r, g, b] = if environment.is_some() {
+            [0; 3]
+        } else {
+            COLOUR
+        };
+        let diffuse = texel(&mut app, [r, g, b, 255]);
+        let environment = environment.map(|(mask, scale)| {
+            let mut faces = [[0, 255, 0]; 6];
+            faces[4] = COLOUR;
+            (
+                cube(&mut app, faces),
+                mask.map(|mask| texel(&mut app, [mask, 0, 0, 255])),
+                scale,
+            )
+        });
+        if environment.is_none() {
+            let mesh = app.world().get::<Mesh3d>(entity).unwrap().0.clone();
+            app.world_mut()
+                .resource_mut::<Assets<Mesh>>()
+                .get_mut(&mesh)
+                .unwrap()
+                .insert_attribute(Mesh::ATTRIBUTE_COLOR, vec![[1.0_f32; 4]; 4]);
+        }
+        let material = app
+            .world()
+            .get::<MeshMaterial3d<StandardMaterial>>(entity)
+            .unwrap()
+            .0
+            .clone();
+        {
+            let mut materials = app.world_mut().resource_mut::<Assets<StandardMaterial>>();
+            let mut material = materials.get_mut(&material).unwrap();
+            material.base_color_texture = Some(diffuse);
+            if let Some((cube, mask, scale)) = environment {
+                material.retail_environment_cube = Some(cube);
+                material.retail_environment_mask = mask;
+                material.retail_surface.as_mut().unwrap().environment_scale = scale;
+            }
+        }
+        spawn_sun(&mut app, [80, 90, 110], 2.0, Vec3::Z);
+        set_ambient(&mut app, [[60, 70, 90]; 6]);
+        let target = target(&mut app);
+        spawn_camera(&mut app, &target, overhead(500.0));
+        read_pixel(&mut app, &target, 12)
+    };
+    let plain = scene(None);
+    assert!(plain.min_element() > 0.02, "the scene is lit: {plain}");
+    // The mask slot's red, 128, times the scale is one.
+    close(
+        scene(Some((Some(128), 255.0 / 128.0))),
+        plain.to_array(),
+        "environment with its mask",
+    );
+    // Without slot 5 the normal map's alpha masks.
+    close(
+        scene(Some((None, 255.0 / 64.0))),
+        plain.to_array(),
+        "environment with the normal alpha",
+    );
+}
+
 /// Example B's scene at one hour: `(sun bytes' mix, SunlightScale, direction, DALC faces, fog
 /// near and far colours, fog scalars)` and the expected lit pixel and tonemap input.
 struct Exterior {
@@ -440,7 +549,8 @@ fn retail_pixel_example_b_exterior() {
             far_rgb: bytes([130, 160, 200]),
             ramp: [1000.0, 80_000.0, 0.5, 0.8],
             lit: [0.966_026, 0.680_193, 0.437_308],
-            input: [0.730_871, 0.562_637, 0.423_793],
+            // SPEC-2 §3 (packed copy): use the R11G11B10 scene colour before fog.
+            input: [0.727_941, 0.562_337, 0.418_580],
         },
         "B 12:00",
     );
@@ -461,7 +571,8 @@ fn retail_pixel_example_b_exterior() {
             far_rgb: at_18([130, 160, 200], [150, 110, 120]),
             ramp: [800.0, 64_000.0, 0.54, 0.84],
             lit: [0.401_255, 0.233_716, 0.159_762],
-            input: [0.379_016, 0.246_230, 0.199_329],
+            // SPEC-2 §3 (packed copy): use the R11G11B10 scene colour before fog.
+            input: [0.377_011, 0.245_161, 0.196_750],
         },
         "B 18:00",
     );
@@ -478,7 +589,7 @@ fn retail_pixel_example_d_sky() {
         ..SkyPalette::SKYRIM_CLEAR_DAY
     });
     let mut image_space = crate::retail_hdr::RetailImageSpace::default();
-    image_space.0.sky_scale = 0.2;
+    image_space.block.sky_scale = 0.2;
     app.insert_resource(image_space);
     let target = target(&mut app);
     let camera = spawn_camera(
